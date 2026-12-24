@@ -118,13 +118,13 @@ static float             s_conf_ema = 0.f;
 /* Once a second, the A-weighted level at the mic: the logger reads it over USB
  * and sets the mic phone's meter from it. gate is the RMS below which a frame
  * isn't analysed, 0 for no gate. */
-static void log_level(const float *psd, float rms, float gate)
+static void log_level(float share, float rms, float gate)
 {
     static double  lvl_a = 0.0, lvl_z = 0.0;
     static int     lvl_n = 0;
     static int64_t lvl_t0 = 0;
     const double ms = (double)rms * (double)rms;
-    lvl_a += ms * a_weighted_share(psd);
+    lvl_a += ms * share;
     lvl_z += ms;
     lvl_n++;
     const int64_t t = esp_timer_get_time();
@@ -312,7 +312,9 @@ static void push_event(DroneEventType type, float ratio, int active, float rms)
 
 static volatile float s_line;
 static volatile bool  s_stream;
+#ifndef CONFIG_TRIPWIRE_WIFI_DETECTOR
 static QueueHandle_t  s_pcm_q;
+#endif
 
 typedef struct {
     uint32_t seq;
@@ -334,6 +336,7 @@ esp_err_t audio_set_line(float line)
 }
 
 float audio_default_line(void) { return tw_net_default_line(); }
+float audio_pair_line(void)    { return tw_net_pair_line(); }
 void  audio_stream(bool on)    { s_stream = on; }
 
 static void load_line(void)
@@ -346,6 +349,7 @@ static void load_line(void)
     nvs_close(h);
 }
 
+#ifndef CONFIG_TRIPWIRE_WIFI_DETECTOR      /* that build sends the sound over Wi-Fi, and needs the memory */
 /* Sends the microphone's own sound over USB, one text line per 32 ms:
  *   ~A <block number> <base64 of 512 little-endian int16>
  * On its own core and at low priority, so a slow PC can't hold up the mic. */
@@ -364,18 +368,37 @@ static void StreamTask(void *arg)
         fwrite(line, 1, (size_t)n + got + 1, stdout);
     }
 }
+#endif
+
+#ifdef CONFIG_TRIPWIRE_WIFI_DETECTOR
+static double s_pw_a, s_pw_z;    /* power since the last report, A-weighted and flat */
+static int    s_pw_n;
+
+static float as_db(double sum) { return sum > 0.0 ? (float)(10.0 * log10(sum / s_pw_n)) : -120.f; }
+
+/** Once a score: the level since the last one, the score and the alarm state. */
+static void wifi_report(const tw_net_out_t *o, float line, bool alarm)
+{
+    wifi_detector_level(as_db(s_pw_a) + LEVEL_DB_AT_WIN_RMS1, as_db(s_pw_z) + LEVEL_DB_AT_WIN_RMS1,
+                        as_db(s_pw_z), alarm, s_lost, o->ready ? o->score : NAN, line);
+    s_pw_a = s_pw_z = 0.0;
+    s_pw_n = 0;
+}
+#endif
 
 static void net_loop(void)
 {
-    static pcm_block_t blk;
     load_line();
     tw_net_reset();
+#ifndef CONFIG_TRIPWIRE_WIFI_DETECTOR
+    static pcm_block_t blk;
     s_pcm_q = xQueueCreate(8, sizeof(pcm_block_t));
     if (s_pcm_q == NULL ||
         xTaskCreatePinnedToCore(StreamTask, "StreamTask", 4096, NULL, 2, NULL, 0) != pdPASS) {
         ESP_LOGW(TAG, "no room for the USB sound stream");
         s_pcm_q = NULL;
     }
+#endif
     ESP_LOGI(TAG, "net: %s, alarm line %.2f (trained line %.2f)", tw_net_name(),
              (double)s_line, (double)tw_net_default_line());
 
@@ -392,6 +415,9 @@ static void net_loop(void)
             continue;
         }
         hop++;
+#ifdef CONFIG_TRIPWIRE_WIFI_DETECTOR
+        wifi_detector_pcm(s_raw + TW_NET_HOP, TW_NET_HOP);
+#else
         if (s_stream && s_pcm_q != NULL) {
             blk.seq = hop;
             for (int i = 0; i < TW_NET_HOP; i++) {
@@ -400,10 +426,17 @@ static void net_loop(void)
             }
             (void)xQueueSend(s_pcm_q, &blk, 0);   /* full: the block number shows the gap */
         }
+#endif
         if (audio_processor_compute_psd(s_fft_work, s_raw, FRAME_SAMPLES) != ESP_OK) continue;
         const float *psd = audio_processor_last_psd();
         const float  rms = audio_processor_last_rms();
-        log_level(psd, rms, 0.f);
+        const float  share = a_weighted_share(psd);
+        log_level(share, rms, 0.f);
+#ifdef CONFIG_TRIPWIRE_WIFI_DETECTOR
+        s_pw_z += (double)rms * rms;
+        s_pw_a += (double)rms * rms * share;
+        s_pw_n++;
+#endif
 
         tw_net_out_t  o;
         const int64_t t0 = esp_timer_get_time();
@@ -417,6 +450,9 @@ static void net_loop(void)
             lost_seen = s_lost;
         }
         if (rms < 1e-6f) ESP_LOGW(TAG, "mic: silent. Check its wires");
+#ifdef CONFIG_TRIPWIRE_WIFI_DETECTOR
+        wifi_report(&o, line, o.ready && (o.score > line || (alarm && below + 1 < NET_CLEAR_AFTER)));
+#endif
         if (!o.ready) continue;
 
         /* 0.5 at the line, for the packet's confidence byte and the logger */
@@ -515,7 +551,7 @@ void AudioTask(void *pvParameters)
         const float rms  = audio_processor_last_rms();
         const float weighted_share = a_weighted_share(psd);
 
-        log_level(psd, rms, RMS_MIN);
+        log_level(weighted_share, rms, RMS_MIN);
 
         frames_total++;
         if ((frames_total % 300) == 0) {
@@ -644,7 +680,7 @@ void AudioTask(void *pvParameters)
             }
         }
 
-#ifdef CONFIG_TRIPWIRE_WIFI_DETECTOR
+#if defined(CONFIG_TRIPWIRE_WIFI_DETECTOR) && !CONFIG_TRIPWIRE_NET
         /* One fresh level/state update per 1024-sample frame (64 ms).
          * Serial diagnostics retain their one-second averaging interval. */
         const double frame_power = (double)rms * rms;
@@ -653,7 +689,7 @@ void AudioTask(void *pvParameters)
             weighted_power > 0.0 ? 10.0 * log10(weighted_power) + LEVEL_DB_AT_WIN_RMS1 : 0.0,
             frame_power > 0.0 ? 10.0 * log10(frame_power) + LEVEL_DB_AT_WIN_RMS1 : 0.0,
             frame_power > 0.0 ? 10.0 * log10(frame_power) : -120.0, alarm,
-            __atomic_load_n(&s_dma_overflows, __ATOMIC_RELAXED));
+            __atomic_load_n(&s_dma_overflows, __ATOMIC_RELAXED), NAN, NAN);
 #endif
 
         static int64_t last_cal_us = 0;

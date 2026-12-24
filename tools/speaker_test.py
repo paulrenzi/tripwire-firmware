@@ -60,6 +60,7 @@ def render(source, destination, seconds, gain_db):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="192.168.4.1")
+    parser.add_argument("--key", help="the board's key (or set TRIPWIRE_KEY)")
     parser.add_argument(
         "--sink", required=True, help="Explicit PulseAudio speaker sink"
     )
@@ -139,7 +140,7 @@ def main():
 
             console.render = checked_render
             wifi_listener.capture(
-                args.host, 8765, directory / "capture", 60, 180, console
+                args.host, 8765, directory / "capture", 60, 180, console, args.key
             )
         except KeyboardInterrupt:
             pass

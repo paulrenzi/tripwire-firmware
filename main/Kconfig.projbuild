@@ -51,6 +51,16 @@ config TRIPWIRE_NET
         net in components/tw_net. Adds the console commands `line` (the alarm
         line) and `audio on|off` (the microphone's sound over USB).
 
+config TRIPWIRE_PAIR_SECONDS
+    int "Tripwire: two posts alarming within this many seconds count as confirmed"
+    default 10
+    range 5 60
+    depends on BATEAR_ROLE_GATEWAY
+    help
+        One post alone is a "maybe". Two neighbours within 10 s is what was
+        scored in tripwire/tools/detector/pairs41.py: about one false alarm a
+        week, with each post set to `line pair`.
+
 config TRIPWIRE_EDGE
     bool "Tripwire edge receiver (gateway variant: no Wi-Fi, no MQTT, no transmit)"
     default n
@@ -102,8 +112,10 @@ config TRIPWIRE_WIFI_DETECTOR
         Replaces LoRa transport with a local TCP stream on port 8765.
         Carries detection events, sound levels and 16 kHz PCM audio.
         Configure wifi_ssid / wifi_pass through the serial console.
-        Without an SSID, creates WPA2 network Tripwire-XIAO (password
-        tripwire-local) at 192.168.4.1. For trusted local networks only.
+        Without an SSID, creates its own WPA2 network Tripwire-XXXX at
+        192.168.4.1. Each board makes its own random key on first start: it
+        is that network's password, and a listener must send it to get sound.
+        `show` prints it over USB.
 
 config BATEAR_I2S_MIC_SLOT_RIGHT
     bool "I2S mic: take RIGHT channel (ICS-43434 L/R pin to VDD)"

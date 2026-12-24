@@ -43,6 +43,7 @@ set(PRIV_DEPS
     esp_adc
     esp_timer
     esp_wifi
+    bootloader_support
     esp_netif
     esp_event
     esp_eth

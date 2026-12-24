@@ -191,4 +191,5 @@ bool tw_net_push(const float *psd, tw_net_out_t *out)
 }
 
 float tw_net_default_line(void) { return TW_NET_LINE; }
+float tw_net_pair_line(void)    { return TW_NET_LINE_PAIR; }
 const char *tw_net_name(void)   { return TW_NET_NAME; }

@@ -3,6 +3,7 @@
 
 #define TW_NET_NAME "wide_none_0"
 #define TW_NET_LINE 3.4500f
+#define TW_NET_LINE_PAIR 1.9500f
 
 static const float tw_ob = 5.37660345e-03f;
 static const float tw_w0[336] = {

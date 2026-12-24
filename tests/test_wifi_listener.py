@@ -70,6 +70,7 @@ class StreamTest(unittest.TestCase):
             with server:
                 stream, _ = server.accept()
                 with stream:
+                    stream.makefile("rb").readline()  # the listener's key
                     items = [
                         (
                             1,
@@ -215,6 +216,78 @@ class StreamTest(unittest.TestCase):
                 self.assertEqual(console.alarms, 2)
                 self.assertEqual(len(console.detections), 2)
                 self.assertIn("DRONE DETECTION", "\n".join(console.lines()))
+
+    def device(self, *packets):
+        """A stand-in board on this computer. Returns its port and what it was sent first."""
+        server = socket.socket()
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        first = []
+
+        def run():
+            with server:
+                stream, _ = server.accept()
+                with stream:
+                    first.append(stream.makefile("rb").readline())
+                    for kind, data in packets:
+                        if isinstance(data, dict):
+                            data = json.dumps(data).encode()
+                        stream.sendall(
+                            listener.HEADER.pack(b"TW01", kind, len(data)) + data
+                        )
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        return server.getsockname()[1], first
+
+    HELLO = {
+        "type": "hello",
+        "sample_rate": 16000,
+        "channels": 1,
+        "sample_width": 2,
+        "net": "wide_none_0",
+        "gain_db": 12,
+    }
+
+    def test_key_is_sent_first_and_score_is_shown(self):
+        level = {"type": "level", "alarm": False, "rms_dbfs": -40, "laeq_dba": 55}
+        port, first = self.device(
+            (1, self.HELLO), (1, {**level, "score": 1.26, "line": 3.45})
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            console = listener.Console(live=False)
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                with self.assertRaises(EOFError):
+                    listener.capture(
+                        "127.0.0.1", port, directory, 60, 0, console, "abc234"
+                    )
+            self.assertIn("score 1.3", output.getvalue())
+            self.assertIn("alarm above 3.5", "\n".join(console.lines()))
+        self.assertEqual(first, [b"KEY abc234\n"])
+
+    def test_refused_key_is_explained_and_makes_no_recording(self):
+        port, _ = self.device(
+            (1, {"type": "error", "message": "wrong or missing key"})
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(ValueError, "wrong or missing key"):
+                listener.capture("127.0.0.1", port, directory, 60, key="nope")
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_stops_before_the_disk_is_full(self):
+        with tempfile.TemporaryDirectory() as directory:
+            recorder = listener.Recorder(directory, 1, keep_free_gb=5)
+            second = struct.pack("<h", 7) * 16000
+            room = type("Room", (), {"free": 6e9})
+            with patch.object(listener.shutil, "disk_usage", return_value=room):
+                recorder.audio(struct.pack("<Q", 0) + second)
+                room.free = 4e9
+                with self.assertRaises(listener.DiskFull):
+                    recorder.audio(struct.pack("<Q", 16000) + second)
+            recorder.close()
+            with wave.open(str(Path(directory) / "audio-00000.wav")) as wav:
+                self.assertEqual(wav.getnframes(), 16000)
 
     def test_bad_header_rejected(self):
         a, b = socket.socketpair()

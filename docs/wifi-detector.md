@@ -15,8 +15,9 @@ available separately.
 | GND | GND | |
 
 Disconnect power before wiring. Firmware reads stereo I2S and selects the
-left slot. Recordings are signed PCM16 little endian, mono, 16 kHz, without
-playback gain. Quiet recordings may need gain when played back. Sound levels
+left slot. Recordings are signed PCM16 little endian, mono, 16 kHz, at +12 dB
+(`gain_db` in `events.jsonl`), so anything over about 108 dB SPL clips.
+The board decides with the trained net in `components/tw_net`, twice a second. Sound levels
 in dBFS are digital levels; dBA / SPL figures are estimates, not calibrated
 measurements.
 
@@ -44,9 +45,13 @@ it through `/dev/serial/by-id/`.
 
 With no saved detector Wi-Fi SSID, the chip creates:
 
-- Network: **Tripwire-XIAO** (2.4 GHz)
-- Password: **tripwire-local**
+- Network: **Tripwire-XXXX** (2.4 GHz; the last four characters are the board's own)
+- Password: the board's key
 - Address: **192.168.4.1**, TCP port **8765**
+
+Each board makes a random 12-character key on its first start and keeps it.
+Plug it in by USB and type `show`, or read the `Listener key:` line it prints
+at start. Erasing the chip makes a new one.
 
 Join that network from the computer. On Linux, mark its connection as
 `ipv4.never-default yes` and `ipv6.never-default yes` if Ethernet is also
@@ -55,11 +60,12 @@ connected, so it does not replace the Internet route.
 Then run from the repository root (Python 3, no additional packages):
 
 ```sh
-./listen.sh
+./listen.sh --key YOURKEY                                 # Linux, macOS
+python tools/wifi_listener.py 192.168.4.1 --key YOURKEY   # Windows
 ```
 
-The launcher runs in the foreground with a live terminal dashboard that updates
-in place, with sound levels sent every 64 ms (about 16 updates per second).
+Setting `TRIPWIRE_KEY` does the same as `--key`. The launcher runs in the foreground with a live terminal dashboard that updates
+in place, with sound levels and the net's score sent twice a second.
 The dashboard displays the latest sound levels without smoothing, refreshing
 up to four times per second (every 250 ms). Alarm transitions display immediately.
 Recordings and file logs retain the full incoming data rate. Serial diagnostics
@@ -97,9 +103,10 @@ under `recordings/<UTC session>/`. `events.jsonl` stores device boot ID,
 alerts, confidence, levels, device uptime, sample offsets, receiver UTC times,
 and per-file starting offsets. Each network reconnect creates a new session.
 Files are recorded continuously while the receiver is connected, so audio
-before and after an alert is retained. This uses about 115 MB/hour; stop the
-listener when finished. There is no automatic disk deletion or recording on
-the XIAO itself. An interrupted active WAV may need header repair after a
+before and after an alert is retained. This uses about 115 MB/hour. It stops
+by itself when the disk has less than 5 GB left (`--keep-free-gb`), so it can
+run overnight; the computer has to stay awake. Nothing is deleted, and nothing
+is recorded on the XIAO itself. An interrupted active WAV may need header repair after a
 hard process kill; completed segments are finalized.
 
 TCP preserves packet order. The audio task uses a bounded nonblocking queue;
@@ -111,14 +118,14 @@ loss whose exact timing is not reconstructed. Treat affected clips as
 incomplete. A current alarm state is included in level updates so reconnects
 do not imply a clear state. Alerts while disconnected are not replayed.
 
-This mode reads continuously instead of using the LoRa detector's 100 ms
-pause after each 1024-sample frame. The detection thresholds are unchanged,
-so frame-count debounce and confidence smoothing respond faster in wall-clock
-time. Detection performance has to be evaluated with recorded examples.
+To find out what sets the detector off where you are, leave the board outside
+for a night and run `tools/detector/outdoor.py` from the
+[tripwire](https://github.com/paulrenzi/tripwire) repository on the recording.
 
-The AP has a published bench password and the TCP endpoint has no separate
-authentication or encryption. Use it locally; do not expose port 8765 to the
-Internet. Anyone joined to this AP can receive microphone audio.
+A listener must send the board's key before it gets any sound, on the board's
+own network and on yours. The stream itself isn't encrypted beyond the Wi-Fi's
+own WPA2. Use it locally; do not expose port 8765 to the Internet. The
+microphone hears people too: tell anyone nearby that it's recording.
 
 ## Optional: join an existing LAN
 
@@ -131,7 +138,7 @@ masked password prompt and suppresses echoed serial credentials (requires
 python3 tools/provision_wifi.py --port /dev/ttyACM0 --ssid "Your network"
 ```
 
-The startup logs print the DHCP address. Use it instead of `192.168.4.1` in
+It prints the board's address and its key. Use it instead of `192.168.4.1` in
 the listener command. The network must offer 2.4 GHz Wi-Fi and allow connections
 between clients. To return to AP mode, send `set wifi_ssid ""` and `reboot`
 through the serial console. Credentials are stored on the chip, not in source.
@@ -143,6 +150,9 @@ python3 -m unittest discover -s tests -v
 ```
 
 ## Indoor Bluetooth replay check
+
+This and the analysis below were made for the old tone rule, before the trained
+net. They still run, but the thresholds they sweep no longer decide anything.
 
 `tools/speaker_test.py` runs a short local adaptation of the
 [Saturday speaker test](https://paulrenzi.github.io/tripwire/weekend-test.html).

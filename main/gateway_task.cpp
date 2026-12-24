@@ -14,6 +14,7 @@
 #include "EspIdfHal.h"
 #include "pin_config.h"
 #include "oled.h"
+#include "pair_rule.h"
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -50,6 +51,7 @@ typedef struct {
 
 #define MAX_DEVICES 256
 static device_state_t s_devices[MAX_DEVICES];
+static pair_post_t s_pair[MAX_DEVICES];
 static uint32_t s_rx_count;
 static uint32_t s_reject_count;
 
@@ -123,7 +125,7 @@ static const char *event_label(uint8_t ev)
     }
 }
 
-static void display_event(const lora_plaintext_t *pt, float rssi, float snr)
+static void display_event(const lora_plaintext_t *pt, float rssi, float snr, int other)
 {
     char line[32];
     oled_clear();
@@ -132,6 +134,11 @@ static void display_event(const lora_plaintext_t *pt, float rssi, float snr)
     snprintf(line, sizeof(line), "Dev %02X: %s",
              pt->device_id, event_label(pt->event_type));
     oled_print(0, 2, line);
+
+    if (other >= 0) {
+        snprintf(line, sizeof(line), "CONFIRMED %02X + %02X", pt->device_id, (unsigned)other);
+        oled_print(0, 3, line);
+    }
 
     snprintf(line, sizeof(line), "RSSI:%d  SNR:%.1f", (int)rssi, snr);
     oled_print(0, 4, line);
@@ -310,8 +317,19 @@ extern "C" void GatewayTask(void *pvParameters)
                  pt.uptime_min, pt.free_heap_kb,
                  pt.tx_fail_count, pt.flags);
 
+        /* Two posts within a few seconds: a real alarm, not one post's mistake. */
+        int other = -1;
+        if (pt.event_type == LORA_EVENT_ALARM || pt.event_type == LORA_EVENT_CLEAR) {
+            other = pair_event(s_pair, pt.device_id, pt.event_type == LORA_EVENT_ALARM,
+                               esp_timer_get_time() / 1000, CONFIG_TRIPWIRE_PAIR_SECONDS * 1000);
+            if (other >= 0) {
+                ESP_LOGW(TAG, "CONFIRMED: posts 0x%02X and 0x%02X within %d s", pt.device_id,
+                         (unsigned)other, CONFIG_TRIPWIRE_PAIR_SECONDS);
+            }
+        }
+
         update_led();
-        display_event(&pt, rssi, snr);
+        display_event(&pt, rssi, snr, other);
 
 #ifndef CONFIG_TRIPWIRE_EDGE
         if (g_mqtt_event_queue) {

@@ -6,6 +6,7 @@ from collections import deque
 from datetime import datetime, timezone
 import json
 import logging
+import os
 from pathlib import Path
 import socket
 import signal
@@ -16,6 +17,10 @@ import time
 import wave
 
 HEADER = struct.Struct("<4sBI")
+
+
+class DiskFull(Exception):
+    """Stops an unattended recording while the computer still has room to work."""
 
 
 def read_exact(stream, size):
@@ -155,7 +160,8 @@ class Console:
             elif kind == "level":
                 print(
                     f"[{stamp}] {'DRONE ALERT' if self.alarm else 'LISTENING'} "
-                    f"{data['rms_dbfs']:.1f} dBFS | LAeq≈{data['laeq_dba']:.1f} dBA",
+                    f"{data['rms_dbfs']:.1f} dBFS | LAeq≈{data['laeq_dba']:.1f} dBA"
+                    + (f" | score {data['score']:.1f}" if "score" in data else ""),
                     flush=True,
                 )
             elif kind == "recording":
@@ -201,7 +207,9 @@ class Console:
             f"Level       LAeq ≈ {level['laeq_dba']:.1f} dBA | LZeq ≈ {level.get('lzeq_db', 0):.1f} dB"
             if level
             else "Level       waiting",
-            f"Confidence  {self.confidence:.3f} (last alert)"
+            f"Score       {level['score']:.1f} (alarm above {level['line']:.1f})"
+            if level and "score" in level
+            else f"Confidence  {self.confidence:.3f} (last alert)"
             if self.confidence is not None
             else "Confidence  —",
             f"Detections  {self.alarms} this run | Most recent first:",
@@ -243,8 +251,9 @@ class Console:
 class Recorder:
     """Rotate WAV files, preserving device sample offsets across network gaps."""
 
-    def __init__(self, directory, segment_seconds=60, console=None):
+    def __init__(self, directory, segment_seconds=60, console=None, keep_free_gb=0):
         self.console = console
+        self.keep_free = keep_free_gb * 1e9
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)
         self.limit = segment_seconds * 16000
@@ -267,6 +276,10 @@ class Recorder:
     def _write(self, pcm, offset):
         while pcm:
             if self.wav is None:
+                if shutil.disk_usage(self.directory).free < self.keep_free:
+                    raise DiskFull(
+                        f"less than {self.keep_free / 1e9:g} GB of disk is free"
+                    )
                 name = f"audio-{self.index:05d}.wav"
                 self.wav = wave.open(str(self.directory / name), "wb")
                 self.wav.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
@@ -322,13 +335,29 @@ class Recorder:
         self.events.close()
 
 
-def capture(host, port, output, segment_seconds, duration=0, console=None):
+def capture(
+    host,
+    port,
+    output,
+    segment_seconds,
+    duration=0,
+    console=None,
+    key=None,
+    keep_free_gb=0,
+):
+    key = key or os.environ.get("TRIPWIRE_KEY", "")
     session = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
     recorder = None
     with socket.create_connection((host, port), timeout=10) as stream:
         stream.settimeout(10)
+        stream.sendall(f"KEY {key}\n".encode())
         kind, payload = read_packet(stream)
         hello = json.loads(payload) if kind == 1 else {}
+        if hello.get("type") == "error":
+            raise ValueError(
+                f"the board says: {hello.get('message')} "
+                "(plug it in by USB and type show to see its key)"
+            )
         if (
             hello.get("type"),
             hello.get("sample_rate"),
@@ -339,7 +368,7 @@ def capture(host, port, output, segment_seconds, duration=0, console=None):
         directory = Path(output) / session
         console = console or Console()
         console.connected(directory)
-        recorder = Recorder(directory, segment_seconds, console)
+        recorder = Recorder(directory, segment_seconds, console, keep_free_gb)
         started = time.monotonic()
         try:
             recorder.log(hello)
@@ -370,6 +399,15 @@ def main():
         help="device IP (192.168.4.1 in access point mode)",
     )
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument(
+        "--key", help="the board's key, shown over USB (or set TRIPWIRE_KEY)"
+    )
+    parser.add_argument(
+        "--keep-free-gb",
+        type=float,
+        default=5,
+        help="stop recording when the disk has less than this left (default 5)",
+    )
     parser.add_argument("--output", default="recordings")
     parser.add_argument("--segment-seconds", type=int, default=60)
     parser.add_argument(
@@ -421,6 +459,7 @@ def main():
         format="%(asctime)s %(levelname)s %(message)s",
         encoding="utf-8",
     )
+    stopped = ""
     with Console(
         live=False if args.plain else None,
         host=f"{args.host}:{args.port}",
@@ -438,7 +477,13 @@ def main():
                         args.segment_seconds,
                         args.duration,
                         console,
+                        args.key,
+                        args.keep_free_gb,
                     )
+                    break
+                except DiskFull as error:
+                    logging.error("Stopped: %s", error)
+                    stopped = f"Stopped because {error}. "
                     break
                 except (OSError, EOFError, ValueError, KeyError) as error:
                     logging.exception("Connection ended")
@@ -449,7 +494,7 @@ def main():
         except KeyboardInterrupt:
             logging.info("Stopped by user; WAV headers finalized")
     print(
-        f"Recording stopped. Audio/events: {output.resolve()}\nDetailed log: {log_path}",
+        f"{stopped}Recording stopped. Audio/events: {output.resolve()}\nDetailed log: {log_path}",
         flush=True,
     )
 

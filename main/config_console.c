@@ -18,6 +18,9 @@
 #include "sdkconfig.h"
 
 #include "audio_task.h"
+#ifdef CONFIG_TRIPWIRE_WIFI_DETECTOR
+#include "wifi_detector.h"
+#endif
 #include "esp_console.h"
 #include "esp_log.h"
 #include "esp_system.h"
@@ -132,6 +135,11 @@ static int cmd_show(int argc, char **argv)
     (void)argc; (void)argv;
 
     printf("\n--- Batear Configuration ---\n\n");
+
+#ifdef CONFIG_TRIPWIRE_WIFI_DETECTOR
+    printf("[detector_wifi]\n  key         = %s  (its own network's password, and wifi_listener.py --key)\n\n",
+           wifi_detector_key());
+#endif
 
     /* LoRa / common config (lora_cfg namespace) */
     printf("[lora_cfg]  (shared network settings)\n");
@@ -505,9 +513,10 @@ static int cmd_line(int argc, char **argv)
     if (argc == 2) {
         char *end;
         const float v = strcmp(argv[1], "default") == 0 ? (end = "", audio_default_line())
+                      : strcmp(argv[1], "pair") == 0    ? (end = "", audio_pair_line())
                                                         : strtof(argv[1], &end);
         if (*end != '\0' || !(v > -50.f && v < 50.f)) {
-            printf("Usage: line [score | default]\n");
+            printf("Usage: line [score | default | pair]\n");
             return 1;
         }
         const esp_err_t err = audio_set_line(v);
@@ -527,7 +536,11 @@ static int cmd_audio(int argc, char **argv)
         printf("Usage: audio on|off\n");
         return 1;
     }
+#ifdef CONFIG_TRIPWIRE_WIFI_DETECTOR
+    printf("This build sends its sound over Wi-Fi: use tools/wifi_listener.py\n");
+#else
     audio_stream(on);
+#endif
     return 0;
 }
 #endif
@@ -582,8 +595,8 @@ void config_console_init(void)
 #if CONFIG_TRIPWIRE_NET
     const esp_console_cmd_t line_cmd = {
         .command = "line",
-        .help = "Show or set the net's alarm line: line [score | default]",
-        .hint = "[score | default]",
+        .help = "Show or set the net's alarm line. pair: lower, for posts that must agree in twos",
+        .hint = "[score | default | pair]",
         .func = cmd_line,
     };
     ESP_ERROR_CHECK(esp_console_cmd_register(&line_cmd));

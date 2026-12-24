@@ -35,7 +35,7 @@ def command(device, text, expected):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--port", default="/dev/ttyACM1")
+    parser.add_argument("--port", default="/dev/ttyACM1", help="COM7, for example, on Windows")
     parser.add_argument("--ssid", required=True)
     parser.add_argument("--address-file")
     args = parser.parse_args()
@@ -74,6 +74,9 @@ def main():
             if match:
                 address = match[1].decode()
                 print(f"Connected. Device IP: {address}", flush=True)
+                key = re.search(rb"Listener key: ([a-z0-9]+)", received)
+                if key:
+                    print(f"Listener key: {key[1].decode()}", flush=True)
                 if args.address_file:
                     Path(args.address_file).write_text(address + "\n")
                 return

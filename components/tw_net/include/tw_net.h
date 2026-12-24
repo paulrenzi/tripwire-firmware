@@ -42,6 +42,10 @@ bool tw_net_push(const float *psd, tw_net_out_t *out);
 /* The alarm line this net was given in training (see tw_net_weights.h). */
 float tw_net_default_line(void);
 
+/* A lower line, for posts where two must agree within 10 s (about one false
+ * alarm a week between them). Alone, a post at this line is wrong too often. */
+float tw_net_pair_line(void);
+
 /* Short name of the net, for the boot log. */
 const char *tw_net_name(void);
 

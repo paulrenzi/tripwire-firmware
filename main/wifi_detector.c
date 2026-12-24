@@ -5,29 +5,46 @@
 #include "audio_processor.h"
 #include "drone_detector.h"
 #include "lorawan_provision.h"
+#include "sdkconfig.h"
+#include "bootloader_random.h"
 #include "esp_event.h"
 #include "esp_log.h"
+#include "esp_mac.h"
 #include "esp_netif.h"
 #include "esp_random.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "nvs.h"
 #include "lwip/sockets.h"
 #include <errno.h>
 #include <inttypes.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 
 #define PORT 8765
-#define SAMPLES AUDIO_PROC_FFT_SIZE
+#if CONFIG_TRIPWIRE_NET
+#include "tw_net.h"
+#define SAMPLES    TW_NET_HOP
+#define BLOCKS     24            /* 0.77 s of sound can wait for the network    */
+#define PCM_SHIFT  14            /* +12 dB: outdoor sound is quiet             */
+#define NET_NAME   tw_net_name()
+#else
+#define SAMPLES    AUDIO_PROC_FFT_SIZE
+#define BLOCKS     12
+#define PCM_SHIFT  16
+#define NET_NAME   ""
+#endif
+#define KEY_LEN    12
 static const char *TAG = "wifi_detector";
 typedef struct {
     uint64_t offset;
     int16_t pcm[SAMPLES];
 } AudioBlock;
 typedef struct {
-    float laeq, lzeq, dbfs;
+    float laeq, lzeq, dbfs, score, line;
     bool alarm;
     uint32_t uptime_ms;
     uint64_t sample_offset;
@@ -37,6 +54,27 @@ static QueueHandle_t audio_q, level_q;
 static uint64_t sample_offset;
 static uint32_t audio_drops;
 static uint32_t boot_id;
+static char s_key[KEY_LEN + 1];
+
+const char *wifi_detector_key(void) { return s_key; }
+
+/* Made once, on the first start, and kept. Erasing the chip makes a new one. */
+static void load_key(void)
+{
+    static const char set[] = "abcdefghjkmnpqrstuvwxyz23456789";
+    nvs_handle_t h;
+    ESP_ERROR_CHECK(nvs_open("detector_wifi", NVS_READWRITE, &h));
+    size_t n = sizeof(s_key);
+    if (nvs_get_str(h, "key", s_key, &n) != ESP_OK || strlen(s_key) != KEY_LEN) {
+        bootloader_random_enable();     /* true random numbers while the radio is still off */
+        for (int i = 0; i < KEY_LEN; i++) s_key[i] = set[esp_random() % (sizeof(set) - 1)];
+        bootloader_random_disable();
+        s_key[KEY_LEN] = '\0';
+        ESP_ERROR_CHECK(nvs_set_str(h, "key", s_key));
+        ESP_ERROR_CHECK(nvs_commit(h));
+    }
+    nvs_close(h);
+}
 
 static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
@@ -53,9 +91,10 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 
 void wifi_detector_init(void)
 {
-    audio_q = xQueueCreate(12, sizeof(AudioBlock));
+    audio_q = xQueueCreate(BLOCKS, sizeof(AudioBlock));
     level_q = xQueueCreate(1, sizeof(Level));
     ESP_ERROR_CHECK(audio_q && level_q ? ESP_OK : ESP_ERR_NO_MEM);
+    load_key();
     boot_id = esp_random();
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
@@ -83,10 +122,12 @@ void wifi_detector_init(void)
         ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
         ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &cfg));
     } else {
-        const char *ap = "Tripwire-XIAO";
-        memcpy(cfg.ap.ssid, ap, strlen(ap));
-        cfg.ap.ssid_len = strlen(ap);
-        memcpy(cfg.ap.password, "tripwire-local", 14);
+        uint8_t mac[6];
+        ESP_ERROR_CHECK(esp_read_mac(mac, ESP_MAC_WIFI_SOFTAP));
+        snprintf(ssid, sizeof(ssid), "Tripwire-%02X%02X", mac[4], mac[5]);
+        memcpy(cfg.ap.ssid, ssid, strlen(ssid));
+        cfg.ap.ssid_len = strlen(ssid);
+        memcpy(cfg.ap.password, s_key, KEY_LEN);
         cfg.ap.authmode = WIFI_AUTH_WPA2_PSK;
         cfg.ap.max_connection = 2;
         cfg.ap.channel = 1;
@@ -95,7 +136,9 @@ void wifi_detector_init(void)
     }
     ESP_ERROR_CHECK(esp_wifi_start());
     ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
-    if (!station) ESP_LOGI(TAG, "Join Tripwire-XIAO; receiver address 192.168.4.1:%d", PORT);
+    /* Over USB only: whoever holds the board may know its key. */
+    ESP_LOGI(TAG, "Listener key: %s", s_key);
+    if (!station) ESP_LOGI(TAG, "Join %s (password: the key); receiver address 192.168.4.1:%d", ssid, PORT);
 }
 
 /* Called from AudioTask in the opt-in Wi-Fi configuration. */
@@ -107,15 +150,19 @@ void wifi_detector_pcm(const int32_t *samples, int count)
     static AudioBlock block;
     block.offset = sample_offset;
     sample_offset += count;
-    for (int i = 0; i < count; ++i) block.pcm[i] = (int16_t)(samples[i] >> 16);
+    for (int i = 0; i < count; ++i) {
+        const int32_t v = samples[i] >> PCM_SHIFT;
+        block.pcm[i] = (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
+    }
     if (xQueueSend(audio_q, &block, 0) != pdTRUE) audio_drops++;
 }
 
 /* Called from AudioTask in the opt-in Wi-Fi configuration. */
 // cppcheck-suppress unusedFunction
-void wifi_detector_level(float laeq, float lzeq, float dbfs, bool alarm, uint32_t dma_overflows)
+void wifi_detector_level(float laeq, float lzeq, float dbfs, bool alarm, uint32_t dma_overflows,
+                         float score, float line)
 {
-    Level level = { .laeq = laeq, .lzeq = lzeq, .dbfs = dbfs, .alarm = alarm,
+    Level level = { .laeq = laeq, .lzeq = lzeq, .dbfs = dbfs, .score = score, .line = line, .alarm = alarm,
         .uptime_ms = (uint32_t)(esp_timer_get_time() / 1000),
         .sample_offset = sample_offset, .audio_drops = audio_drops, .dma_overflows = dma_overflows };
     xQueueOverwrite(level_q, &level);
@@ -141,6 +188,23 @@ static bool packet(int fd, uint8_t kind, const void *data, uint32_t len)
     return send_all(fd, header, sizeof(header)) && send_all(fd, data, len);
 }
 
+/* The first line from a listener must be "KEY <key>". The sound is of whoever is
+ * near the board, so being on the same network isn't enough to get it. */
+static bool key_ok(int fd)
+{
+    char line[4 + KEY_LEN + 2];
+    size_t n = 0;
+    struct timeval timeout = {.tv_sec = 3, .tv_usec = 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    for (;;) {
+        if (n == sizeof(line) || recv(fd, line + n, 1, 0) != 1) return false;
+        if (line[n] == '\n') break;
+        n++;
+    }
+    line[n] = '\0';
+    return strncmp(line, "KEY ", 4) == 0 && strcmp(line + 4, s_key) == 0;
+}
+
 void WifiDetectorTask(void *arg)
 {
     (void)arg;
@@ -162,14 +226,27 @@ void WifiDetectorTask(void *arg)
         if (fd < 0) { vTaskDelay(pdMS_TO_TICKS(100)); continue; }
         struct timeval timeout = {.tv_sec = 2, .tv_usec = 0};
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+        if (!key_ok(fd)) {
+            static const char no[] = "{\"type\":\"error\",\"message\":\"wrong or missing key\"}";
+            (void)packet(fd, 1, no, sizeof(no) - 1);
+            /* Closing with bytes unread would cut the message off. */
+            char rest[32];
+            shutdown(fd, SHUT_WR);
+            for (int i = 0; i < 8 && recv(fd, rest, sizeof(rest), 0) > 0; i++) { }
+            ESP_LOGW(TAG, "Listener refused: wrong or missing key");
+            close(fd);
+            continue;
+        }
         xQueueReset(audio_q);
         xQueueReset(g_drone_event_queue);
         int len = snprintf(json, sizeof(json),
             "{\"type\":\"hello\",\"device_id\":%u,\"boot_id\":%" PRIu32 ","
-            "\"sample_rate\":16000,\"channels\":1,\"sample_width\":2}",
-            lorawan_get_keys()->device_id, boot_id);
+            "\"sample_rate\":16000,\"channels\":1,\"sample_width\":2,"
+            "\"gain_db\":%d,\"net\":\"%s\"}",
+            lorawan_get_keys()->device_id, boot_id, (16 - PCM_SHIFT) * 6, NET_NAME);
         bool ok = packet(fd, 1, json, len);
-        ESP_LOGI(TAG, "Receiver connected");
+        ESP_LOGI(TAG, "Receiver connected; free memory %u KB, least so far %u KB",
+                 (unsigned)(esp_get_free_heap_size() / 1024), (unsigned)(esp_get_minimum_free_heap_size() / 1024));
         while (ok) {
             DroneEvent_t event;
             while (ok && xQueueReceive(g_drone_event_queue, &event, 0) == pdTRUE) {
@@ -188,6 +265,9 @@ void WifiDetectorTask(void *arg)
                     "\"sample_offset\":%" PRIu64 ",\"audio_drops\":%" PRIu32 ",\"dma_overflows\":%" PRIu32 "}",
                     level.uptime_ms, level.laeq, level.lzeq, level.dbfs,
                     level.alarm ? "true" : "false", level.sample_offset, level.audio_drops, level.dma_overflows);
+                if (isfinite(level.score))      /* write over the closing brace */
+                    len += snprintf(json + len - 1, sizeof(json) - (size_t)len + 1,
+                                    ",\"score\":%.2f,\"line\":%.2f}", level.score, level.line) - 1;
                 ok = packet(fd, 1, json, len);
             }
             if (ok && xQueueReceive(audio_q, &block, pdMS_TO_TICKS(20)) == pdTRUE)
