@@ -9,8 +9,9 @@ dependencies:
 
   ## RadioLib — SX1262 / LoRa driver (https://github.com/jgromes/RadioLib)
   ## Component registry: https://components.espressif.com/components/jgromes/radiolib
+  ## Pinned: the next major version changes the HAL and SX1262::begin (2026-12-24).
   jgromes/radiolib:
-    version: ">=6.6.0"
+    version: "~7.8.1"
 
   ## ESP-MQTT: built-in on ESP-IDF <=5.x, removed from core in v6.0.
   espressif/mqtt:
