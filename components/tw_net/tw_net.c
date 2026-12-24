@@ -2,7 +2,8 @@
  * tw_net.c - see tw_net.h
  *
  * The network runs one frequency row at a time. Each stage keeps only the last
- * few rows it needs, so it takes about 55 KB of RAM instead of 250 KB.
+ * few rows it needs, so it takes about 95 KB of RAM instead of 250 KB, or about
+ * 62 KB in whole numbers (tw_net_int16.h), which Arm chips use.
  */
 #include "tw_net.h"
 
@@ -17,6 +18,23 @@
 #define FRAMES  61           /* spectra in 2 s             */
 #define HALF    16           /* local average: this many bins either side */
 #define Q       4096.f       /* features are kept as int16 */
+
+static int16_t s_feat[FRAMES][BINS];
+static int     s_head, s_have, s_since, s_nscore;
+static float   s_scores[TW_NET_SMOOTH];
+
+/* Whole-number layers where the chip has the instructions for them. */
+#ifndef TW_NET_INT16
+#if defined(__ARM_FEATURE_DSP) && __ARM_FEATURE_DSP
+#define TW_NET_INT16 1
+#else
+#define TW_NET_INT16 0
+#endif
+#endif
+
+#if TW_NET_INT16
+#include "tw_net_int16.h"
+#else
 
 typedef struct {
     int kh, ph, sw, tin, tout, cin, cout;
@@ -36,9 +54,6 @@ static stage_t S[5] = {
     { 5, 2, 2, 16,  8, 48, 64, tw_dw4, tw_db4, tw_pw4, tw_pb4, r4, o4, 0 },
 };
 
-static int16_t s_feat[FRAMES][BINS];
-static int     s_head, s_have, s_since, s_nscore;
-static float   s_scores[TW_NET_SMOOTH];
 static float   s_sum[64], s_max[64];
 static int     s_cells;
 
@@ -126,6 +141,8 @@ static float run(void)
     for (int c = 0; c < 64; c++) a += tw_ow[c] * (s_sum[c] / (float)s_cells) + tw_ow[64 + c] * s_max[c];
     return a;
 }
+
+#endif /* TW_NET_INT16 */
 
 void tw_net_reset(void)
 {

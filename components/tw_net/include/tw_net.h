@@ -19,8 +19,13 @@ extern "C" {
 #define TW_NET_HOP     512   /* new samples per spectrum                 */
 #define TW_NET_FFT     1024
 #define TW_NET_PSD     513   /* spectrum length: bins 0..Nyquist         */
+/* Twice a second, averaged over 5. A slow chip can be built with 32 and 3: once
+ * a second over the same 4 s, for half the work. Scored on 565 hours of sound
+ * it hears as well (tripwire/tools/detector/pairs41.py). */
+#ifndef TW_NET_EVERY
 #define TW_NET_EVERY   16    /* spectra between scores                   */
 #define TW_NET_SMOOTH  5     /* scores averaged into the answer          */
+#endif
 
 typedef struct {
     float raw;     /* score of the last 2 s                              */
