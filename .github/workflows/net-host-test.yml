@@ -1,0 +1,16 @@
+name: tw_net host test
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+jobs:
+  scores:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Compare the C net with PyTorch's scores
+        run: make -C components/tw_net/test

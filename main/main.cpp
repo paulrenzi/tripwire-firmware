@@ -86,9 +86,14 @@ extern "C" void app_main(void)
 
     static TaskHandle_t audio_h, lora_h;
 
+#if CONFIG_TRIPWIRE_NET
+    constexpr int audio_stack = 12 * 1024;
+#else
+    constexpr int audio_stack = 6 * 1024;
+#endif
     BaseType_t ret = xTaskCreatePinnedToCore(
         AudioTask, "AudioTask",
-        6 * 1024 / sizeof(StackType_t),
+        audio_stack / sizeof(StackType_t),
         NULL, configMAX_PRIORITIES - 2,
         &audio_h, 1);
     if (ret != pdPASS) {

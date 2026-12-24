@@ -42,6 +42,15 @@ config TRIPWIRE_LISTENER
         Builds the detector as a tripwire listener. Today this only names
         the build; the I2 relay and the duty-cycled sleep land here later.
 
+config TRIPWIRE_NET
+    bool "Tripwire: decide with the trained net instead of the tone rule"
+    default n
+    depends on BATEAR_ROLE_DETECTOR
+    help
+        Listens without gaps and scores the last 2 s twice a second with the
+        net in components/tw_net. Adds the console commands `line` (the alarm
+        line) and `audio on|off` (the microphone's sound over USB).
+
 config TRIPWIRE_EDGE
     bool "Tripwire edge receiver (gateway variant: no Wi-Fi, no MQTT, no transmit)"
     default n

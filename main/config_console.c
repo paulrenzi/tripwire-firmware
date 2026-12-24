@@ -17,6 +17,7 @@
 #include "config_console.h"
 #include "sdkconfig.h"
 
+#include "audio_task.h"
 #include "esp_console.h"
 #include "esp_log.h"
 #include "esp_system.h"
@@ -472,6 +473,43 @@ static int cmd_reboot(int argc, char **argv)
     return 0;  /* unreachable */
 }
 
+#if CONFIG_TRIPWIRE_NET
+/* ================================================================
+ * "line" and "audio" commands
+ * ================================================================ */
+
+static int cmd_line(int argc, char **argv)
+{
+    if (argc == 2) {
+        char *end;
+        const float v = strcmp(argv[1], "default") == 0 ? (end = "", audio_default_line())
+                                                        : strtof(argv[1], &end);
+        if (*end != '\0' || !(v > -50.f && v < 50.f)) {
+            printf("Usage: line [score | default]\n");
+            return 1;
+        }
+        const esp_err_t err = audio_set_line(v);
+        if (err != ESP_OK) {
+            printf("Error: %s\n", esp_err_to_name(err));
+            return 1;
+        }
+    }
+    printf("alarm line = %.2f (trained line %.2f)\n", (double)audio_line(), (double)audio_default_line());
+    return 0;
+}
+
+static int cmd_audio(int argc, char **argv)
+{
+    const bool on = argc == 2 && strcmp(argv[1], "on") == 0;
+    if (!on && !(argc == 2 && strcmp(argv[1], "off") == 0)) {
+        printf("Usage: audio on|off\n");
+        return 1;
+    }
+    audio_stream(on);
+    return 0;
+}
+#endif
+
 /* ================================================================
  * Console initialisation
  * ================================================================ */
@@ -518,6 +556,24 @@ void config_console_init(void)
         .func = cmd_reboot,
     };
     ESP_ERROR_CHECK(esp_console_cmd_register(&reboot_cmd));
+
+#if CONFIG_TRIPWIRE_NET
+    const esp_console_cmd_t line_cmd = {
+        .command = "line",
+        .help = "Show or set the net's alarm line: line [score | default]",
+        .hint = "[score | default]",
+        .func = cmd_line,
+    };
+    ESP_ERROR_CHECK(esp_console_cmd_register(&line_cmd));
+
+    const esp_console_cmd_t audio_cmd = {
+        .command = "audio",
+        .help = "Send the microphone's sound over USB: audio on|off",
+        .hint = "on|off",
+        .func = cmd_audio,
+    };
+    ESP_ERROR_CHECK(esp_console_cmd_register(&audio_cmd));
+#endif
 
     ESP_ERROR_CHECK(esp_console_start_repl(repl));
     ESP_LOGI(TAG, "Console ready — type 'help' for commands");

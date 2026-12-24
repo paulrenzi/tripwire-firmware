@@ -15,11 +15,20 @@
 #include "freertos/queue.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "driver/gpio.h"
 #include "driver/i2s_std.h"
 #include "sdkconfig.h"
 
 #if CONFIG_BATEAR_ROLE_WIRED_DETECTOR
 #include "tf_recorder.h"
+#endif
+
+#if CONFIG_TRIPWIRE_NET
+#include <stdio.h>
+#include <string.h>
+#include "mbedtls/base64.h"
+#include "nvs.h"
+#include "tw_net.h"
 #endif
 
 static const char *TAG = "audio";
@@ -94,6 +103,44 @@ static float a_weighted_share(const float *psd)
 }
 static float             s_conf_ema = 0.f;
 
+/* Once a second, the A-weighted level at the mic: the logger reads it over USB
+ * and sets the mic phone's meter from it. gate is the RMS below which a frame
+ * isn't analysed, 0 for no gate. */
+static void log_level(const float *psd, float rms, float gate)
+{
+    static double  lvl_a = 0.0, lvl_z = 0.0;
+    static int     lvl_n = 0;
+    static int64_t lvl_t0 = 0;
+    static bool    lvl_ready = false;
+    if (!lvl_ready) { build_a_weighting(); lvl_ready = true; }
+    const double ms = (double)rms * (double)rms;
+    lvl_a += ms * a_weighted_share(psd);
+    lvl_z += ms;
+    lvl_n++;
+    const int64_t t = esp_timer_get_time();
+    if (lvl_t0 == 0) lvl_t0 = t;
+    if (t - lvl_t0 < 1000000LL) return;
+    const double la = lvl_a / lvl_n, lz = lvl_z / lvl_n;
+    ESP_LOGI(TAG, "level: LAeq=%.1f dBA LZeq=%.1f dB rms=%.1f dBFS gate=%.1f dBFS",
+             la > 0.0 ? 10.0 * log10(la) + LEVEL_DB_AT_WIN_RMS1 : 0.0,
+             lz > 0.0 ? 10.0 * log10(lz) + LEVEL_DB_AT_WIN_RMS1 : 0.0,
+             lz > 0.0 ? 10.0 * log10(lz) : -120.0,
+             gate > 0.f ? 20.0 * log10(gate) : -120.0);
+    lvl_a = lvl_z = 0.0; lvl_n = 0; lvl_t0 = t;
+}
+
+#if CONFIG_TRIPWIRE_NET
+/* Sound the I2S driver threw away because nobody read it in time. */
+static volatile uint32_t s_lost;
+
+static bool IRAM_ATTR on_rx_overflow(i2s_chan_handle_t h, i2s_event_data_t *e, void *ctx)
+{
+    (void)h; (void)e; (void)ctx;
+    s_lost++;
+    return false;
+}
+#endif
+
 static esp_err_t i2s_microphone_init(void)
 {
     /*
@@ -101,8 +148,17 @@ static esp_err_t i2s_microphone_init(void)
      * (active_slot=1) with that mask can yield all-zero RX; use STEREO + software
      * deinterleave — same effective data as legacy ESP32 mono + LEFT.
      */
+#ifdef PIN_MIC_LR
+    gpio_reset_pin((gpio_num_t)PIN_MIC_LR);
+    gpio_set_level((gpio_num_t)PIN_MIC_LR, 0);
+    gpio_set_direction((gpio_num_t)PIN_MIC_LR, GPIO_MODE_OUTPUT);
+#endif
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
+#if CONFIG_TRIPWIRE_NET
+    chan_cfg.dma_desc_num  = 16;   /* 256 ms: rides out one run of the net */
+#else
     chan_cfg.dma_desc_num  = 6;
+#endif
     chan_cfg.dma_frame_num = 256;
 
     esp_err_t err = i2s_new_channel(&chan_cfg, NULL, &s_rx);
@@ -135,6 +191,10 @@ static esp_err_t i2s_microphone_init(void)
         s_rx = NULL;
         return err;
     }
+#if CONFIG_TRIPWIRE_NET
+    const i2s_event_callbacks_t cbs = { .on_recv_q_ovf = on_rx_overflow };
+    ESP_ERROR_CHECK(i2s_channel_register_event_callback(s_rx, &cbs, NULL));
+#endif
     return i2s_channel_enable(s_rx);
 }
 
@@ -196,7 +256,7 @@ static bool read_pcm_chunk_bytes(uint8_t *dst, size_t need_bytes)
 /** STEREO Philips: read 2 * n int32 (L,R,…), copy one channel to mono `out`. */
 static bool read_pcm_frame_i32(int32_t *out, int n)
 {
-    if (n != FRAME_SAMPLES) {
+    if (n <= 0 || n > FRAME_SAMPLES) {
         return false;
     }
     const size_t need_bytes = (size_t)n * 2u * sizeof(int32_t);
@@ -228,6 +288,145 @@ static void push_event(DroneEventType type, float ratio, int active, float rms)
     }
 }
 
+#if CONFIG_TRIPWIRE_NET
+/* ------------------------------------------------------------------------
+ * Tripwire: the trained net, listening without a gap
+ * ---------------------------------------------------------------------- */
+
+#define NET_CLEAR_AFTER  8       /* scores below the line before CLEAR: about 4 s */
+#define PCM_SHIFT        14      /* 16-bit copy at +12 dB: clips at about 108 dB SPL */
+
+static volatile float s_line;
+static volatile bool  s_stream;
+static QueueHandle_t  s_pcm_q;
+
+typedef struct {
+    uint32_t seq;
+    int16_t  pcm[TW_NET_HOP];
+} pcm_block_t;
+
+float audio_line(void) { return s_line; }
+
+esp_err_t audio_set_line(float line)
+{
+    nvs_handle_t h;
+    esp_err_t err = nvs_open("tw_cfg", NVS_READWRITE, &h);
+    if (err != ESP_OK) return err;
+    err = nvs_set_i32(h, "line_milli", (int32_t)lrintf(line * 1000.f));
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    if (err == ESP_OK) s_line = line;
+    return err;
+}
+
+float audio_default_line(void) { return tw_net_default_line(); }
+void  audio_stream(bool on)    { s_stream = on; }
+
+static void load_line(void)
+{
+    s_line = tw_net_default_line();
+    nvs_handle_t h;
+    int32_t milli;
+    if (nvs_open("tw_cfg", NVS_READONLY, &h) != ESP_OK) return;
+    if (nvs_get_i32(h, "line_milli", &milli) == ESP_OK) s_line = (float)milli / 1000.f;
+    nvs_close(h);
+}
+
+/* Sends the microphone's own sound over USB, one text line per 32 ms:
+ *   ~A <block number> <base64 of 512 little-endian int16>
+ * On its own core and at low priority, so a slow PC can't hold up the mic. */
+static void StreamTask(void *arg)
+{
+    (void)arg;
+    static pcm_block_t   b;
+    static unsigned char line[16 + 4 * ((sizeof b.pcm + 2) / 3) + 2];
+    for (;;) {
+        if (xQueueReceive(s_pcm_q, &b, portMAX_DELAY) != pdTRUE) continue;
+        const int n = snprintf((char *)line, 16, "~A %08" PRIx32 " ", b.seq);
+        size_t got = 0;
+        if (mbedtls_base64_encode(line + n, sizeof line - (size_t)n - 1, &got,
+                                  (const unsigned char *)b.pcm, sizeof b.pcm) != 0) continue;
+        line[(size_t)n + got] = '\n';
+        fwrite(line, 1, (size_t)n + got + 1, stdout);
+    }
+}
+
+static void net_loop(void)
+{
+    static pcm_block_t blk;
+    load_line();
+    tw_net_reset();
+    s_pcm_q = xQueueCreate(8, sizeof(pcm_block_t));
+    if (s_pcm_q == NULL ||
+        xTaskCreatePinnedToCore(StreamTask, "StreamTask", 4096, NULL, 2, NULL, 0) != pdPASS) {
+        ESP_LOGW(TAG, "no room for the USB sound stream");
+        s_pcm_q = NULL;
+    }
+    ESP_LOGI(TAG, "net: %s, alarm line %.2f (trained line %.2f)", tw_net_name(),
+             (double)s_line, (double)tw_net_default_line());
+
+    while (!read_pcm_frame_i32(s_raw, FRAME_SAMPLES)) vTaskDelay(pdMS_TO_TICKS(10));
+    log_pcm_int32_span(s_raw, FRAME_SAMPLES, raw_i32_rms_norm(s_raw, FRAME_SAMPLES), "first frame");
+
+    bool     alarm = false;
+    int      below = 0, count = 0;
+    uint32_t hop = 0, lost_seen = s_lost;
+    for (;;) {
+        memmove(s_raw, s_raw + TW_NET_HOP, TW_NET_HOP * sizeof(int32_t));
+        if (!read_pcm_frame_i32(s_raw + TW_NET_HOP, TW_NET_HOP)) {
+            tw_net_reset();
+            continue;
+        }
+        hop++;
+        if (s_stream && s_pcm_q != NULL) {
+            blk.seq = hop;
+            for (int i = 0; i < TW_NET_HOP; i++) {
+                const int32_t v = s_raw[TW_NET_HOP + i] >> PCM_SHIFT;
+                blk.pcm[i] = (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
+            }
+            (void)xQueueSend(s_pcm_q, &blk, 0);   /* full: the block number shows the gap */
+        }
+        if (audio_processor_compute_psd(s_fft_work, s_raw, FRAME_SAMPLES) != ESP_OK) continue;
+        const float *psd = audio_processor_last_psd();
+        const float  rms = audio_processor_last_rms();
+        log_level(psd, rms, 0.f);
+
+        tw_net_out_t  o;
+        const int64_t t0 = esp_timer_get_time();
+        if (!tw_net_push(psd, &o)) continue;
+        const int ms = (int)((esp_timer_get_time() - t0) / 1000);
+        const float line = s_line;
+        ESP_LOGI(TAG, "net: score=%.2f raw=%.2f line=%.2f alarm=%d ready=%d ms=%d lost=%" PRIu32 " at=%" PRIu32,
+                 (double)o.score, (double)o.raw, (double)line, alarm, o.ready, ms, s_lost, hop);
+        if (s_lost != lost_seen) {
+            ESP_LOGW(TAG, "mic: lost %" PRIu32 " blocks of 16 ms", s_lost - lost_seen);
+            lost_seen = s_lost;
+        }
+        if (rms < 1e-6f) ESP_LOGW(TAG, "mic: silent. Check its wires");
+        if (!o.ready) continue;
+
+        /* 0.5 at the line, for the packet's confidence byte and the logger */
+        const float conf = 1.f / (1.f + expf(line - o.score));
+        if (o.score > line) {
+            below = 0;
+            if (!alarm) {
+                HarmonicAnalysisResult hr;
+                (void)analyze_harmonics(psd, AUDIO_PROC_PSD_BINS, HARM_F0_MIN_HZ, HARM_F0_MAX_HZ, &hr);
+                alarm = true;
+                ESP_LOGW(TAG, "ALARM #%d: f0=%.1f Hz conf=%.2f rms=%.5f",
+                         ++count, (double)hr.fundamental_hz, (double)conf, (double)rms);
+                push_event(DRONE_EVENT_ALARM, conf,
+                           hr.fundamental_bin > 255 ? 255 : hr.fundamental_bin, rms);
+            }
+        } else if (alarm && ++below >= NET_CLEAR_AFTER) {
+            alarm = false;
+            ESP_LOGI(TAG, "CLEAR (score=%.2f)", (double)o.score);
+            push_event(DRONE_EVENT_CLEAR, conf, 0, rms);
+        }
+    }
+}
+#endif /* CONFIG_TRIPWIRE_NET */
+
 void AudioTask(void *pvParameters)
 {
     (void)pvParameters;
@@ -250,6 +449,10 @@ void AudioTask(void *pvParameters)
     }
     ESP_LOGI(TAG, "I2S OK — port0 STEREO→mono BCLK=%d WS=%d DIN=%d",
              PIN_I2S_BCLK, PIN_I2S_WS, PIN_I2S_DIN);
+
+#if CONFIG_TRIPWIRE_NET
+    net_loop();   /* never returns */
+#endif
 
     int  sustain_on      = 0;
     int  sustain_off     = 0;
@@ -292,29 +495,7 @@ void AudioTask(void *pvParameters)
         const float *psd = audio_processor_last_psd();
         const float rms  = audio_processor_last_rms();
 
-        /* Once a second, the A-weighted level at the mic: the logger reads it
-         * over USB and sets the mic phone's meter from it. */
-        {
-            static double  lvl_a = 0.0, lvl_z = 0.0;
-            static int     lvl_n = 0;
-            static int64_t lvl_t0 = 0;
-            static bool    lvl_ready = false;
-            if (!lvl_ready) { build_a_weighting(); lvl_ready = true; }
-            const double ms = (double)rms * (double)rms;
-            lvl_a += ms * a_weighted_share(psd);
-            lvl_z += ms;
-            lvl_n++;
-            const int64_t t = esp_timer_get_time();
-            if (lvl_t0 == 0) lvl_t0 = t;
-            if (t - lvl_t0 >= 1000000LL) {
-                const double la = lvl_a / lvl_n, lz = lvl_z / lvl_n;
-                ESP_LOGI(TAG, "level: LAeq=%.1f dBA LZeq=%.1f dB rms=%.1f dBFS gate=%.1f dBFS",
-                         la > 0.0 ? 10.0 * log10(la) + LEVEL_DB_AT_WIN_RMS1 : 0.0,
-                         lz > 0.0 ? 10.0 * log10(lz) + LEVEL_DB_AT_WIN_RMS1 : 0.0,
-                         lz > 0.0 ? 10.0 * log10(lz) : -120.0, 20.0 * log10(RMS_MIN));
-                lvl_a = lvl_z = 0.0; lvl_n = 0; lvl_t0 = t;
-            }
-        }
+        log_level(psd, rms, RMS_MIN);
 
         frames_total++;
         if ((frames_total % 300) == 0) {

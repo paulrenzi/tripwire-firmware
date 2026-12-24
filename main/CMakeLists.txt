@@ -45,6 +45,7 @@ set(PRIV_DEPS
     espressif__esp-dsp
     mbedtls
     tw_codec
+    tw_net
     nvs_flash
     console
     app_update

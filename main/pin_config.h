@@ -154,10 +154,12 @@
 #define BOARD_IDF_TARGET    "esp32s3"
 #define BOARD_FLASH_SIZE    "8MB"
 
-/* I2S microphone — D3 / D4 / D5 */
+/* I2S microphone — D3 / D4 / D5. The mic's L/R pin goes to D2, held low by
+ * us: the XIAO has a single GND pin, and the mic needs it for itself. */
 #define PIN_I2S_BCLK     4
 #define PIN_I2S_WS       5
 #define PIN_I2S_DIN      6
+#define PIN_MIC_LR       3
 
 /* LoRa SX1262 SPI — fixed carrier wiring */
 #define PIN_LORA_SCK     7
